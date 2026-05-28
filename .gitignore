@@ -1,0 +1,6 @@
+node_modules/
+dist/
+pkg/
+.DS_Store
+package-lock.json
+*.js.map

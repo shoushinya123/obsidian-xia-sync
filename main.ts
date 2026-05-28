@@ -1,5 +1,4 @@
-import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, requestUrl } from "obsidian"
-import * as crypto from "crypto"
+import { App, Notice, Plugin, PluginSettingTab, Setting, requestUrl } from "obsidian"
 
 interface XiaSyncSettings {
   apiUrl: string
@@ -17,6 +16,18 @@ const DEFAULT_SETTINGS: XiaSyncSettings = {
   syncInterval: 60,
 }
 
+async function hashBuffer(buf: ArrayBuffer): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", buf)
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, "0")).join("")
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  let binary = ""
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
 export default class XiaSyncPlugin extends Plugin {
   settings: XiaSyncSettings
   syncTimer: number | null = null
@@ -26,7 +37,6 @@ export default class XiaSyncPlugin extends Plugin {
     await this.loadSettings()
     this.addStatusBar()
 
-    // 命令：手动同步
     this.addCommand({
       id: "xia-sync-pull",
       name: "从云端拉取更新",
@@ -38,24 +48,17 @@ export default class XiaSyncPlugin extends Plugin {
       callback: () => this.syncPush(),
     })
 
-    // 设置页面
     this.addSettingTab(new XiaSyncSettingTab(this.app, this))
 
-    // 文件保存时自动推送
     if (this.settings.autoSync) {
-      this.registerEvent(
-        this.app.vault.on("modify", async (file) => {
-          await this.uploadFile(file.path)
-        })
-      )
-      this.registerEvent(
-        this.app.vault.on("create", async (file) => {
-          await this.uploadFile(file.path)
-        })
-      )
+      this.registerEvent(this.app.vault.on("modify", async (file) => {
+        await this.uploadFile(file.path)
+      }))
+      this.registerEvent(this.app.vault.on("create", async (file) => {
+        await this.uploadFile(file.path)
+      }))
     }
 
-    // 启动时自动拉取
     this.app.workspace.onLayoutReady(async () => {
       if (this.settings.autoSync && this.settings.vaultName) {
         this.setStatus("同步中...")
@@ -80,21 +83,17 @@ export default class XiaSyncPlugin extends Plugin {
 
   addStatusBar() {
     this.statusBarEl = this.addStatusBarItem()
-    this.statusBarEl.setText("小夏 Sync: 就绪")
+    this.statusBarEl.setText("Xia Sync: 就绪")
   }
 
   setStatus(text: string) {
-    if (this.statusBarEl) this.statusBarEl.setText(`小夏 Sync: ${text}`)
+    if (this.statusBarEl) this.statusBarEl.setText(`Xia Sync: ${text}`)
   }
 
   startAutoSync() {
     if (this.syncTimer) clearInterval(this.syncTimer)
-    this.syncTimer = window.setInterval(() => {
-      this.syncPull()
-    }, this.settings.syncInterval * 1000)
+    this.syncTimer = window.setInterval(() => this.syncPull(), this.settings.syncInterval * 1000)
   }
-
-  // ─── API helpers ─────────────────────────────
 
   async apiGet(path: string, params?: Record<string, string>) {
     const url = new URL(`${this.settings.apiUrl}${path}`)
@@ -106,20 +105,6 @@ export default class XiaSyncPlugin extends Plugin {
     })
   }
 
-  async apiPut(path: string, body: any) {
-    return await requestUrl({
-      url: `${this.settings.apiUrl}${path}`,
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.settings.token}`,
-      },
-      body: JSON.stringify(body),
-    })
-  }
-
-  // ─── Sync ────────────────────────────────────
-
   async syncPull() {
     if (!this.settings.vaultName) {
       new Notice("请先在设置中配置 Vault 名称")
@@ -127,7 +112,6 @@ export default class XiaSyncPlugin extends Plugin {
     }
 
     try {
-      // 1. 对比 hash
       const localHashes = await this.getLocalFileHashes()
       const res = await requestUrl({
         url: `${this.settings.apiUrl}/vaults/${encodeURIComponent(this.settings.vaultName)}/sync`,
@@ -145,7 +129,6 @@ export default class XiaSyncPlugin extends Plugin {
         return
       }
 
-      // 2. 下载新增/修改的文件
       let pulled = 0
       for (const item of data.needsDownload || []) {
         try {
@@ -154,19 +137,16 @@ export default class XiaSyncPlugin extends Plugin {
             { path: item.path }
           )
 
-          const filePath = `${this.settings.vaultName}/${item.path}`
-          const dir = filePath.substring(0, filePath.lastIndexOf("/"))
-          if (dir && dir !== this.settings.vaultName) {
+          const dir = item.path.includes("/") ? item.path.substring(0, item.path.lastIndexOf("/")) : ""
+          if (dir) {
             try { await this.app.vault.createFolder(dir) } catch {}
           }
 
-          const adapter = this.app.vault.adapter
-          await adapter.writeBinary(filePath, fileRes.arrayBuffer)
+          await this.app.vault.adapter.writeBinary(item.path, fileRes.arrayBuffer)
           pulled++
         } catch {}
       }
 
-      // 3. 上传本地独有的文件
       let pushed = 0
       for (const path of data.needsUpload || []) {
         try {
@@ -186,8 +166,6 @@ export default class XiaSyncPlugin extends Plugin {
   }
 
   async syncPush() {
-    new Notice("小夏 Sync: 开始推送...")
-    // 全量上传所有文件
     const files = this.app.vault.getFiles()
     let count = 0
     for (const file of files) {
@@ -200,22 +178,18 @@ export default class XiaSyncPlugin extends Plugin {
   }
 
   async uploadFile(filePath: string) {
-    const adapter = this.app.vault.adapter
-    const content = await adapter.readBinary(filePath)
-    const hash = crypto.createHash("md5").update(Buffer.from(content)).digest("hex")
-
-    // 通过网盘上传 API
-    const formData = new FormData()
-    formData.append("files", new Blob([content]), filePath)
-    formData.append("parentPath", `/obsidian/${this.settings.vaultName}`)
+    const content = await this.app.vault.adapter.readBinary(filePath)
+    const hash = await hashBuffer(content)
+    const contentB64 = arrayBufferToBase64(content)
 
     await requestUrl({
-      url: `${this.settings.apiUrl.replace("/obsidian", "/smart-drive")}/files`,
-      method: "POST",
+      url: `${this.settings.apiUrl}/vaults/${encodeURIComponent(this.settings.vaultName)}/file?path=${encodeURIComponent(filePath)}`,
+      method: "PUT",
       headers: {
+        "Content-Type": "application/json",
         Authorization: `Bearer ${this.settings.token}`,
       },
-      body: formData,
+      body: JSON.stringify({ content: contentB64, hash }),
     })
   }
 
@@ -224,18 +198,12 @@ export default class XiaSyncPlugin extends Plugin {
     const result: Array<{ path: string; hash: string; modifiedAt: string }> = []
     for (const file of files) {
       const content = await this.app.vault.readBinary(file)
-      const hash = crypto.createHash("md5").update(Buffer.from(content)).digest("hex")
-      result.push({
-        path: file.path,
-        hash,
-        modifiedAt: new Date(file.stat.mtime).toISOString(),
-      })
+      const hash = await hashBuffer(content)
+      result.push({ path: file.path, hash, modifiedAt: new Date(file.stat.mtime).toISOString() })
     }
     return result
   }
 }
-
-// ─── Settings Tab ──────────────────────────────────
 
 class XiaSyncSettingTab extends PluginSettingTab {
   plugin: XiaSyncPlugin
@@ -248,62 +216,31 @@ class XiaSyncSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this
     containerEl.empty()
-
-    containerEl.createEl("h2", { text: "小夏同学 Sync — 设置" })
-
-    new Setting(containerEl)
-      .setName("API 地址")
-      .setDesc("xia-next 的 Obsidian API 地址")
-      .addText(text => text
-        .setPlaceholder("https://xiaoxiatongxue.com/api/obsidian")
-        .setValue(this.plugin.settings.apiUrl)
-        .onChange(async (value) => {
-          this.plugin.settings.apiUrl = value
-          await this.plugin.saveSettings()
-        }))
+    containerEl.createEl("h2", { text: "Xia Sync - 设置" })
 
     new Setting(containerEl)
-      .setName("Token")
-      .setDesc("AIHUB 访问令牌 (Bearer Token)")
-      .addText(text => text
-        .setPlaceholder("sk-...")
-        .setValue(this.plugin.settings.token)
-        .onChange(async (value) => {
-          this.plugin.settings.token = value
-          await this.plugin.saveSettings()
-        }))
+      .setName("API 地址").setDesc("xia-next Obsidian API")
+      .addText(t => t.setPlaceholder("https://xiaoxiatongxue.com/api/obsidian").setValue(this.plugin.settings.apiUrl)
+        .onChange(async v => { this.plugin.settings.apiUrl = v; await this.plugin.saveSettings() }))
 
     new Setting(containerEl)
-      .setName("Vault 名称")
-      .setDesc("云端 Vault 文件夹名，例如 knowledge")
-      .addText(text => text
-        .setPlaceholder("knowledge")
-        .setValue(this.plugin.settings.vaultName)
-        .onChange(async (value) => {
-          this.plugin.settings.vaultName = value
-          await this.plugin.saveSettings()
-        }))
+      .setName("Token").setDesc("AIHUB 访问令牌")
+      .addText(t => t.setPlaceholder("sk-...").setValue(this.plugin.settings.token)
+        .onChange(async v => { this.plugin.settings.token = v; await this.plugin.saveSettings() }))
 
     new Setting(containerEl)
-      .setName("自动同步")
-      .setDesc("启动时自动拉取，保存时自动推送")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.autoSync)
-        .onChange(async (value) => {
-          this.plugin.settings.autoSync = value
-          await this.plugin.saveSettings()
-        }))
+      .setName("Vault 名称").setDesc("云端文件夹名")
+      .addText(t => t.setPlaceholder("knowledge").setValue(this.plugin.settings.vaultName)
+        .onChange(async v => { this.plugin.settings.vaultName = v; await this.plugin.saveSettings() }))
 
     new Setting(containerEl)
-      .setName("同步间隔（秒）")
-      .setDesc("自动拉取的时间间隔")
-      .addSlider(slider => slider
-        .setLimits(30, 300, 30)
-        .setValue(this.plugin.settings.syncInterval)
-        .setDynamicTooltip()
-        .onChange(async (value) => {
-          this.plugin.settings.syncInterval = value
-          await this.plugin.saveSettings()
-        }))
+      .setName("自动同步").setDesc("启动拉取 + 保存推送")
+      .addToggle(t => t.setValue(this.plugin.settings.autoSync)
+        .onChange(async v => { this.plugin.settings.autoSync = v; await this.plugin.saveSettings() }))
+
+    new Setting(containerEl)
+      .setName("同步间隔（秒）").setDesc("自动拉取间隔")
+      .addSlider(s => s.setLimits(30, 300, 30).setValue(this.plugin.settings.syncInterval).setDynamicTooltip()
+        .onChange(async v => { this.plugin.settings.syncInterval = v; await this.plugin.saveSettings() }))
   }
 }
