@@ -1,0 +1,10 @@
+{
+  "id": "xia-sync",
+  "name": "小夏同学 Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "通过 xia-next 智能网盘实现 Obsidian Vault 跨设备同步",
+  "author": "野谷科技",
+  "authorUrl": "https://xiaoxiatongxue.com",
+  "isDesktopOnly": false
+}
